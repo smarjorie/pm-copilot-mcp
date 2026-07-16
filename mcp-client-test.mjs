@@ -1,0 +1,10 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+const transport = new StreamableHTTPClientTransport(new URL("http://localhost:3111/api/mcp"));
+const client = new Client({ name: "smoke", version: "0.0.1" });
+await client.connect(transport);
+const tools = await client.listTools();
+console.log("TOOLS:", tools.tools.map(t => t.name).join(", "));
+const prompts = await client.listPrompts();
+console.log("PROMPTS:", prompts.prompts.map(p => p.name).join(", "));
+await client.close();
