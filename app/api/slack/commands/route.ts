@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { waitUntil } from "@vercel/functions";
 import crypto from "node:crypto";
 import { env, optionalEnv } from "@/lib/env";
-import { listOpenIssues, listTeams } from "@/lib/linear";
+import { listOpenIssues, listTeams, createIssues } from "@/lib/linear";
 import { buildWeeklyDigest } from "@/lib/digest";
 
 export const maxDuration = 300;
@@ -52,8 +52,36 @@ const HELP = [
   "*Comandos do PM Copilot:*",
   "• `/copilot digest <time>` — posta o digest de issues abertas do time neste canal",
   "• `/copilot tarefas <time>` — lista as issues abertas (visível só pra você)",
+  "• `/copilot task \"título\" [email] [YYYY-MM-DD] [time]` — cria issue no Linear",
+  "  _ex: `/copilot task \"Revisar PRD do checkout\" ana@empresa.com 2026-07-24 PROD`_",
   "• `/copilot times` — lista os times do Linear",
 ].join("\n");
+
+/**
+ * Parser do `/copilot task`:
+ *  - texto entre aspas → título (obrigatório)
+ *  - token com @ → e-mail do assignee
+ *  - token YYYY-MM-DD → prazo
+ *  - token restante → time (senão usa DIGEST_LINEAR_TEAM)
+ */
+function parseTaskArgs(arg: string): { title?: string; email?: string; dueDate?: string; team?: string } {
+  const titleMatch = arg.match(/"([^"]+)"|“([^”]+)”/);
+  const title = (titleMatch?.[1] ?? titleMatch?.[2])?.trim();
+  const rest = arg.replace(titleMatch?.[0] ?? "", "").trim();
+  const tokens = rest.split(/\s+/).filter(Boolean);
+  let email: string | undefined;
+  let dueDate: string | undefined;
+  let team: string | undefined;
+  for (const t of tokens) {
+    // Slack pode formatar e-mails como <mailto:ana@x.com|ana@x.com>
+    const mailto = t.match(/^<mailto:([^|>]+)(?:\|[^>]*)?>$/i);
+    const raw = mailto?.[1] ?? t;
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) email = raw;
+    else if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) dueDate = raw;
+    else team = raw;
+  }
+  return { title, email, dueDate, team };
+}
 
 export async function POST(req: Request) {
   const rawBody = await req.text();
@@ -107,6 +135,58 @@ export async function POST(req: Request) {
         })()
       );
       return NextResponse.json({ response_type: "ephemeral", text: `⏳ Buscando issues do time *${team}*...` });
+    }
+
+    case "task": {
+      const parsed = parseTaskArgs(arg);
+      if (!parsed.title) {
+        return NextResponse.json({
+          response_type: "ephemeral",
+          text: 'O título precisa vir entre aspas: `/copilot task "Revisar PRD do checkout" ana@empresa.com 2026-07-24 PROD`',
+        });
+      }
+      const team = parsed.team || defaultTeam;
+      if (!team) {
+        return NextResponse.json({
+          response_type: "ephemeral",
+          text: "Informe o time no final do comando ou configure DIGEST_LINEAR_TEAM.",
+        });
+      }
+      const userName = params.get("user_name") ?? "alguém";
+      waitUntil(
+        (async () => {
+          try {
+            const [result] = await createIssues(team, [
+              {
+                title: parsed.title!,
+                description: `Criada via /copilot no Slack por @${userName}.`,
+                assigneeEmail: parsed.email,
+                dueDate: parsed.dueDate,
+              },
+            ]);
+            if (result.status === "created") {
+              const extras = [
+                parsed.email ? `dono: ${parsed.email}` : null,
+                parsed.dueDate ? `prazo: ${parsed.dueDate}` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              await respond(
+                responseUrl,
+                `✅ Criada <${result.url}|${result.identifier}> — ${result.title}${extras ? ` (${extras})` : ""}`,
+                true
+              );
+            } else if (result.status === "skipped_duplicate") {
+              await respond(responseUrl, `♻️ Já existe uma issue aberta com esse título: <${result.url}|${result.identifier}>`);
+            } else {
+              await respond(responseUrl, `⚠️ Erro ao criar a task: ${result.detail}`);
+            }
+          } catch (e) {
+            await respond(responseUrl, `⚠️ Erro ao criar a task: ${e instanceof Error ? e.message : e}`);
+          }
+        })()
+      );
+      return NextResponse.json({ response_type: "ephemeral", text: `⏳ Criando task no time *${team}*...` });
     }
 
     case "times": {
